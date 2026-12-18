@@ -4,8 +4,11 @@ import {normalizeDocument, validDocument} from './documentos.mjs';
 import {makeZip} from './pacote.mjs';
 import {supabaseUrl, supabasePublishableKey} from './config.mjs';
 
+const recoveryParams = new URLSearchParams(location.hash.slice(1));
+const isRecoveryLink = recoveryParams.get('type') === 'recovery';
 const client = supabaseUrl && supabasePublishableKey
-  ? window.supabase.createClient(supabaseUrl, supabasePublishableKey) : null;
+  ? window.supabase.createClient(supabaseUrl, supabasePublishableKey, isRecoveryLink
+    ? {auth:{persistSession:false,autoRefreshToken:false}} : undefined) : null;
 const stages = ['Captado','Em análise','Aprovado','Reprovado'];
 const modalities = ['Pregão eletrônico','Pregão presencial','Concorrência','Dispensa','Inexigibilidade','Aquisição simplificada · Caixa Escolar','Chamada pública','Obra · Caixa Escolar','Processo análogo','Pesquisa de preços','Concurso','Leilão','Diálogo competitivo'];
 const money = new Intl.NumberFormat('pt-BR',{style:'currency',currency:'BRL',minimumFractionDigits:4,maximumFractionDigits:4});
@@ -1524,6 +1527,48 @@ function editOwnAccount() {
   },{onSaved:result=>{openTeam().then(()=>message(result)).catch(error=>message(error.message));}});
 }
 
+function requestPasswordRecovery(email) {
+  edit('Recuperar senha',[['email','E-mail da conta','email',email]],async values=>{
+    const address=values.email.trim().toLowerCase();
+    if (address==='demo@example.com') return;
+    const redirectTo=new URL('./',location.href).href;
+    const {error}=await client.auth.resetPasswordForEmail(address,{redirectTo});
+    if (error) throw new Error('Não foi possível solicitar o link agora. Tente novamente em alguns minutos.');
+  },{decorate:form=>{
+    form.elements.email.required=true;
+    form.elements.email.autocomplete='email';
+  },onSaved:()=>{
+    byId('login-form').querySelector('[role=alert]').textContent=
+      'Se o e-mail estiver cadastrado, você receberá um link. Confira também a pasta de spam.';
+  }});
+}
+
+function completePasswordRecovery(recoverySession) {
+  const dialog=byId('editor');
+  let completed=false;
+  edit('Redefinir senha',[
+    ['password','Nova senha','password'],
+    ['confirmacao','Confirme a nova senha','password']
+  ],async ({password,confirmacao})=>{
+    if (password!==confirmacao) throw new Error('As senhas precisam ser iguais.');
+    if (password.length<8) throw new Error('Use pelo menos oito caracteres.');
+    const {data,error}=await client.auth.getSession();
+    if (error || data.session?.user.id!==recoverySession.user.id) {
+      throw new Error('O link de recuperação expirou. Solicite um novo link.');
+    }
+    const {error:updateError}=await client.auth.updateUser({password});
+    if (updateError) throw updateError;
+    completed=true;
+  },{decorate:form=>{
+    for (const field of form.querySelectorAll('input[type=password]')) field.autocomplete='new-password';
+  },onSaved:()=>{}});
+  dialog.addEventListener('close',()=>{
+    const loginUrl=new URL('./?acesso=1',location.href);
+    if (completed) loginUrl.searchParams.set('senha','atualizada');
+    location.replace(loginUrl);
+  },{once:true});
+}
+
 function editOwnPassword() {
   edit('Alterar senha',[
     ['password','Nova senha','password'],
@@ -3004,6 +3049,7 @@ function render() {
     access.innerHTML = '<section class="auth-intro"><a class="auth-brand" href="./site.html" aria-label="Site da E-Lementar Licitações"><img src="./logo-elementar.png" alt="E-Lementar" width="1254" height="1254"><strong>Licitações</strong></a><h2>Da oportunidade à entrega.</h2><p>Organize editais, propostas e fornecimentos ao poder público.</p></section><section class="auth-access"><h2>Acesse sua empresa</h2><form id="login-form"><label>E-mail<input name="email" type="email" autocomplete="username" required></label><label>Senha<input name="password" type="password" autocomplete="current-password" required></label><button type="submit" class="primary">Entrar</button><p role="alert"></p></form></section>';
     view.append(access);
     const form = byId('login-form');
+    action('Esqueci minha senha',()=>requestPasswordRecovery(form.elements.email.value),form);
     form.onsubmit = async event => {
       event.preventDefault();
       const button = event.submitter;
@@ -3748,16 +3794,31 @@ void checkVersion();
 try {
   if(client){
     const {data,error}=await client.auth.getSession();
-    if(error) throw error;
-    session=data.session;
     const route=new URLSearchParams(location.search);
-    if(!session && !route.has('acesso') && !route.has('v')) location.replace('./site.html');
-    if(session) {
-      await loadGroups();
-      if(master) await openClients();
+    if (isRecoveryLink || recoveryParams.has('error_code') || route.has('error_code')) {
+      history.replaceState(null,'',new URL('./?acesso=1',location.href));
+      render();
+      if (!error && data.session && isRecoveryLink && data.session.access_token===recoveryParams.get('access_token') &&
+          data.session.user.email?.toLowerCase()!=='demo@example.com') {
+        completePasswordRecovery(data.session);
+      } else {
+        byId('login-form').querySelector('[role=alert]').textContent=
+          'O link de recuperação é inválido ou expirou. Solicite um novo.';
+      }
+    } else {
+      if(error) throw error;
+      session=data.session;
+      if(!session && !route.has('acesso') && !route.has('v')) location.replace('./site.html');
+      if(session) {
+        await loadGroups();
+        if(master) await openClients();
+      }
+      render();
+      if (!session && route.get('senha')==='atualizada') {
+        byId('login-form').querySelector('[role=alert]').textContent='Senha redefinida. Entre com a nova senha.';
+      }
     }
-  } else await load();
-  render();
+  } else { await load(); render(); }
 } catch(error) { render(); message(error.message); }
 
 function clampWorkspaceText() {
@@ -3778,3 +3839,4 @@ function clampWorkspaceText() {
 const workspaceTextObserver=new MutationObserver(clampWorkspaceText);
 workspaceTextObserver.observe(byId('view'),{childList:true,subtree:true});
 clampWorkspaceText();
+
